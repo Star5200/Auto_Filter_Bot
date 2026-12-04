@@ -281,17 +281,64 @@ async def announce_movie_update(bot, message):
     await sts.edit("\n\n".join(result_lines))
 
 
+_REQ_CUT = re.compile(
+    r"\b((?:19|20)\d{2}|s\d{1,2}(?:e\d{1,3})?|e\d{1,3}|season|\d{3,4}p|4k|web|webrip|webdl|hdrip|hdtc|bluray|brrip|"
+    r"hdtv|nf|amzn|dvdrip|hevc|x264|x265|10bit|dual|multi|hindi|tamil|telugu|malayalam|kannada|bengali|english)\b", re.I)
+
+
+def _parse_req_title(text):
+    """'Mookuthi.Amman.2.2026.1080p.mkv' -> ('mookuthi amman', 2, 2026, None)  = (naam, part number, saal, season)"""
+    t = re.sub(r"\.(mkv|mp4|avi|mov|webm|ts)$", "", str(text or ""), flags=re.I)
+    t = re.sub(r"^\s*[\[(][^\])]*[\])]\s*", "", t)
+    t = re.sub(r"@\w+", " ", t)
+    t = re.sub(r"[\W_]+", " ", t.lower()).strip()
+    ym = re.search(r"\b((?:19|20)\d{2})\b", t)
+    year = int(ym.group(1)) if ym else None
+    sm = re.search(r"\bs(\d{1,2})(?:e\d{1,3})?\b", t)
+    season = int(sm.group(1)) if sm else None
+    title = t
+    for m in _REQ_CUT.finditer(t):
+        if m.start() > 2:
+            title = t[:m.start()]
+            break
+    title = title.strip()
+    num = 1
+    nm = re.search(r"(?:\bpart\s*)?\b(\d{1,2})$", title)
+    if nm:
+        num = int(nm.group(1))
+        title = title[:nm.start()].strip()
+    return title, num, year, season
+
+
+def request_matches_file(query, file_name):
+    """User ki request is file se milti hai? Naam, part number (2 vs 1), saal aur season sab milne chahiye."""
+    qt, qn, qy, qs = _parse_req_title(query)
+    ft, fn, fy, fs = _parse_req_title(file_name)
+    if len(qt) < 3 or len(ft) < 3:
+        return False
+    if fuzz.ratio(qt, ft) < 88:
+        return False
+    if qn != fn:  # 'Mookuthi Amman 2' ki request ko 'Mookuthi Amman' (part 1) se match nahi karna
+        return False
+    if qy and fy and abs(qy - fy) > 1:
+        return False
+    if qs is not None and fs is not None and qs != fs:
+        return False
+    if qs is not None and fs is None:  # season maangi thi par ye series ki file nahi hai
+        return False
+    return True
+
+
 async def notify_pending_requesters(bot, file_name):
     pending = await db.get_all_movie_requests()
     if not pending:
         return
-    clean_name = normalize(clean_mentions_links(file_name)).lower()
+    clean_name = clean_mentions_links(file_name)
     for req in pending:
-        query_text = (req.get('query') or '').strip().lower()
+        query_text = (req.get('query') or '').strip()
         if not query_text:
             continue
-        score = fuzz.partial_ratio(query_text, clean_name)
-        if score < 75:
+        if not request_matches_file(query_text, clean_name):
             continue
         try:
             claimed = await db.delete_movie_request(req['_id'])

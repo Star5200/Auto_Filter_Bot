@@ -417,6 +417,7 @@ async def advantage_spoll_choker(bot, query):
 @Client.on_callback_query(filters.regex(r"^notifyme_search#"))
 async def notifyme_search_cb(bot, query):
     search = unquote_plus(query.data.split("#", 1)[1])
+    search = re.sub(r"\s+", " ", re.sub(r"[._]+", " ", search)).strip()  # 'Mookuthi.Amman.2.' -> 'Mookuthi Amman 2'
     try:
         await query.answer("🔎 Searching...")
     except Exception:
