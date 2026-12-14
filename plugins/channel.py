@@ -1,3 +1,4 @@
+import os
 import re
 import logging
 import asyncio
@@ -228,6 +229,7 @@ async def announce_movie_update(bot, message):
             "<code>/announce\nMirzapur\nHercai\nSingham Again</code>"
         )
         return
+    await _movie_updates_housekeeping()
     queries = [q.strip() for q in raw.split("\n") if q.strip()]
     sts = await message.reply_text(f"<b>🔎 {len(queries)} movie(s) process ho rahi hain...</b>")
     posted, not_found, failed = [], [], []
@@ -243,6 +245,9 @@ async def announce_movie_update(bot, message):
             media_info = extract_media_info(file_name, caption)
             base_name = media_info["base_name"]
             existing = await db.movie_updates.find_one({"_id": base_name})
+            if existing and existing.get("channel_id") != MOVIE_UPDATE_CHANNEL:
+                await db.movie_updates.delete_one({"_id": base_name})  # purane channel ka record
+                existing = None
             if existing:
                 refreshed_files = []
                 for old_file in existing.get("files", []):
@@ -599,20 +604,66 @@ async def media_handler(bot, message):
         logger.exception("Error processing media")
 
 
+# --- MongoDB storage bachane ke liye ---------------------------------------------------------
+# Cover/poster ki raw image ab MongoDB mein save nahi hoti (har movie ka 30-150 KB bhaari padta tha).
+# Cover thodi der RAM mein rehta hai, aur post bhejne ke baad sirf uska chhota Telegram file_id DB mein jaata hai.
+_COVER_CACHE = {}
+_housekeeping_done = False
+MOVIE_UPDATE_KEEP_DAYS = max(1, int(os.environ.get("MOVIE_UPDATE_KEEP_DAYS", "7") or 7))
+
+
+def _remember_cover(key, data):
+    if not data:
+        return
+    _COVER_CACHE.pop(key, None)
+    _COVER_CACHE[key] = bytes(data)
+    while len(_COVER_CACHE) > 100:
+        _COVER_CACHE.pop(next(iter(_COVER_CACHE)))
+
+
+async def _movie_updates_housekeeping():
+    """Ek baar chalta hai: purane docs se poster_bytes hatao + MOVIE_UPDATE_KEEP_DAYS baad auto-delete (TTL)."""
+    global _housekeeping_done
+    if _housekeeping_done:
+        return
+    _housekeeping_done = True
+    try:
+        col = db.movie_updates
+        # Purane (delete/badle hue) update channel ke saare records ek saath saaf -> storage turant khaali
+        gone = await col.delete_many({"channel_id": {"$ne": MOVIE_UPDATE_CHANNEL}})
+        logger.info("movie_updates: purane channel ke %s records hataye", getattr(gone, "deleted_count", "?"))
+        await col.update_many({"created_at": {"$exists": False}}, {"$set": {"created_at": datetime.utcnow()}})
+        res = await col.update_many({"poster_bytes": {"$exists": True}}, {"$unset": {"poster_bytes": ""}})
+        try:
+            await col.create_index("created_at", expireAfterSeconds=MOVIE_UPDATE_KEEP_DAYS * 86400)
+        except Exception:
+            await db.db.command("collMod", "movie_updates", index={
+                "keyPattern": {"created_at": 1}, "expireAfterSeconds": MOVIE_UPDATE_KEEP_DAYS * 86400})
+        logger.info("movie_updates housekeeping done: poster_bytes hataye=%s, auto-delete=%s din",
+                    getattr(res, "modified_count", "?"), MOVIE_UPDATE_KEEP_DAYS)
+    except Exception as e:
+        _housekeeping_done = False
+        logger.warning("movie_updates housekeeping failed: %s", e)
+
+
 async def _send_cover(bot, movie_doc, text, buttons):
     """
     Update channel mein DB file ke cover/thumbnail ke saath post bhejta hai.
     LINK_PREVIEW kuch bhi ho, agar file mein cover/thumbnail hai toh photo post hi jayega!
     """
-    cover = movie_doc.get("poster_bytes")
-    if not cover:
+    cover = _COVER_CACHE.get(movie_doc.get("_id")) or movie_doc.get("poster_bytes")
+    photo = None
+    if cover:
+        photo = BytesIO(bytes(cover))
+        photo.name = "cover.jpg"
+    elif movie_doc.get("poster_file_id"):
+        photo = movie_doc["poster_file_id"]  # pehle bheji photo ka file_id (bytes DB mein nahi)
+    if photo is None:
         return None
     try:
-        bio = BytesIO(bytes(cover))
-        bio.name = "cover.jpg"
         return await bot.send_photo(
             chat_id=MOVIE_UPDATE_CHANNEL,
-            photo=bio,
+            photo=photo,
             caption=text,
             reply_markup=buttons,
             parse_mode=enums.ParseMode.HTML
@@ -626,8 +677,10 @@ async def _send_cover(bot, movie_doc, text, buttons):
 
 async def process_and_send_update(bot, filename, caption, cover=None):
     try:
+        await _movie_updates_housekeeping()
         media_info = extract_media_info(filename, caption)
         base_name = media_info["base_name"]
+        _remember_cover(base_name, cover)
         processed = media_info["processed"]
 
         lock = locks[base_name]
@@ -646,6 +699,10 @@ async def _process_with_lock(bot, filename, caption, media_info, base_name, proc
         db.movie_updates = db.db.movie_updates
 
     movie_doc = await db.movie_updates.find_one({"_id": base_name})
+    if movie_doc and movie_doc.get("channel_id") != MOVIE_UPDATE_CHANNEL:
+        # Ye record purane (delete/badle hue) movie-update channel ka hai -> hatao, naye channel mein fresh post banegi
+        await db.movie_updates.delete_one({"_id": base_name})
+        movie_doc = None
     error_tmdb = False
     file_data = {
         "filename": filename,
@@ -698,7 +755,9 @@ async def _process_with_lock(bot, filename, caption, media_info, base_name, proc
             "is_photo": False,
             "error_tmdb": error_tmdb,
             "is_backdrop": False,
-            "poster_bytes": cover if cover else None
+            "poster_file_id": None,
+            "channel_id": MOVIE_UPDATE_CHANNEL,
+            "created_at": datetime.utcnow()
         }
         try:
             await db.movie_updates.insert_one(movie_doc)
@@ -709,26 +768,15 @@ async def _process_with_lock(bot, filename, caption, media_info, base_name, proc
             if movie_doc:
                 if any(f["filename"] == filename for f in movie_doc["files"]):
                     return
-                update_fields = {"$push": {"files": file_data}}
-                if cover and not movie_doc.get("poster_bytes"):
-                    update_fields["$set"] = {"poster_bytes": cover}
-                await db.movie_updates.update_one({"_id": base_name}, update_fields)
+                await db.movie_updates.update_one({"_id": base_name}, {"$push": {"files": file_data}})
                 await update_movie_message(bot, base_name)
     else:
         if any(f["filename"] == filename for f in movie_doc["files"]):
-            if cover and not movie_doc.get("poster_bytes"):
-                await db.movie_updates.update_one(
-                    {"_id": base_name},
-                    {"$set": {"poster_bytes": cover}}
-                )
+            if cover and not movie_doc.get("poster_file_id") and not movie_doc.get("poster_bytes"):
                 await update_movie_message(bot, base_name)
             return
 
-        update_fields = {"$push": {"files": file_data}}
-        if cover and not movie_doc.get("poster_bytes"):
-            update_fields["$set"] = {"poster_bytes": cover}
-
-        await db.movie_updates.update_one({"_id": base_name}, update_fields)
+        await db.movie_updates.update_one({"_id": base_name}, {"$push": {"files": file_data}})
         await update_movie_message(bot, base_name)
 
 
@@ -765,10 +813,11 @@ async def send_movie_update(bot, base_name):
                 msg = await bot.send_message(**send_params)
                 is_photo = False
 
-            await db.movie_updates.update_one(
-                {"_id": base_name},
-                {"$set": {"message_id": msg.id, "is_photo": is_photo}}
-            )
+            set_fields = {"message_id": msg.id, "is_photo": is_photo}
+            fid = getattr(getattr(msg, "photo", None), "file_id", None)
+            if is_photo and fid:
+                set_fields["poster_file_id"] = fid
+            await db.movie_updates.update_one({"_id": base_name}, {"$set": set_fields})
             return msg
         except FloodWait as e:
             wait_time = e.value + 2
@@ -795,7 +844,7 @@ async def update_movie_message(bot, base_name):
 
         message_id = movie_doc.get("message_id")
         is_photo = movie_doc.get("is_photo", False)
-        has_cover = bool(movie_doc.get("poster_bytes"))
+        has_cover = bool(_COVER_CACHE.get(base_name) or movie_doc.get("poster_bytes") or movie_doc.get("poster_file_id"))
 
         if not message_id:
             await send_movie_update(bot, base_name)
