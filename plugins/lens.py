@@ -69,6 +69,30 @@ for _name, _codes in _LANGS.items():
     for _c in _codes.split():
         LANG_BY_CODE[_c] = _name
 
+
+# Duniya ki zyadatar languages (ISO 639-1). MediaInfo ke tag mein jo bhi code aaye, uska naam yahan se milta hai.
+_ISO1 = """aa Afar|ab Abkhazian|af Afrikaans|ak Akan|am Amharic|an Aragonese|ar Arabic|as Assamese|av Avaric|ay Aymara|
+az Azerbaijani|ba Bashkir|be Belarusian|bg Bulgarian|bi Bislama|bm Bambara|bn Bengali|bo Tibetan|br Breton|bs Bosnian|
+ca Catalan|ce Chechen|ch Chamorro|co Corsican|cs Czech|cv Chuvash|cy Welsh|da Danish|de German|dv Dhivehi|dz Dzongkha|
+ee Ewe|el Greek|en English|eo Esperanto|es Spanish|et Estonian|eu Basque|fa Persian|ff Fulah|fi Finnish|fj Fijian|
+fo Faroese|fr French|fy Frisian|ga Irish|gd Gaelic|gl Galician|gn Guarani|gu Gujarati|gv Manx|ha Hausa|he Hebrew|
+hi Hindi|hr Croatian|ht Haitian|hu Hungarian|hy Armenian|id Indonesian|ig Igbo|is Icelandic|it Italian|iu Inuktitut|
+ja Japanese|jv Javanese|ka Georgian|kg Kongo|ki Kikuyu|kk Kazakh|kl Kalaallisut|km Khmer|kn Kannada|ko Korean|
+ks Kashmiri|ku Kurdish|kw Cornish|ky Kyrgyz|la Latin|lb Luxembourgish|lg Ganda|li Limburgish|ln Lingala|lo Lao|
+lt Lithuanian|lv Latvian|mg Malagasy|mi Maori|mk Macedonian|ml Malayalam|mn Mongolian|mr Marathi|ms Malay|mt Maltese|
+my Burmese|nb Norwegian|ne Nepali|nl Dutch|nn Norwegian|no Norwegian|ny Chichewa|oc Occitan|om Oromo|or Odia|
+os Ossetian|pa Punjabi|pi Pali|pl Polish|ps Pashto|pt Portuguese|qu Quechua|rm Romansh|ro Romanian|ru Russian|
+rw Kinyarwanda|sa Sanskrit|sc Sardinian|sd Sindhi|se Sami|si Sinhala|sk Slovak|sl Slovenian|sm Samoan|sn Shona|
+so Somali|sq Albanian|sr Serbian|st Sotho|su Sundanese|sv Swedish|sw Swahili|ta Tamil|te Telugu|tg Tajik|th Thai|
+ti Tigrinya|tk Turkmen|tl Filipino|tn Tswana|to Tongan|tr Turkish|tt Tatar|tw Twi|ug Uyghur|uk Ukrainian|ur Urdu|
+uz Uzbek|ve Venda|vi Vietnamese|wo Wolof|xh Xhosa|yi Yiddish|yo Yoruba|zh Chinese|zu Zulu"""
+_TITLE_SKIP = {"ewe", "lao", "twi", "manx", "latin", "pali", "irish", "basque", "sami", "kongo", "ganda", "venda", "tongan"}
+for _item in _ISO1.replace("\n", "").split("|"):
+    _c, _n = _item.strip().split(" ", 1)
+    LANG_BY_CODE.setdefault(_c, _n)
+    LANG_BY_CODE.setdefault(_n.lower(), _n)
+_TITLE_NAMES = {n.lower(): n for n in set(LANG_BY_CODE.values()) if n.lower() not in _TITLE_SKIP}
+
 _flood_until = 0.0
 _own_ids = deque(maxlen=1000)
 _queues = defaultdict(list)   # chat_id -> heap of (message.id, n, message)
@@ -85,10 +109,15 @@ def _lang_of_track(track):
         c = re.split(r"[-_ ]", c.strip().lower())[0]
         if c in LANG_BY_CODE:
             return LANG_BY_CODE[c]
-    # language "und" ho toh track ka title try karo (e.g. "Hindi 5.1")
-    found = [n for n in detect_langs(track.title or "") if n != "Dual Audio"]
-    if found:
-        return found[0]
+    # language "und" ho toh track ka title / naam try karo (e.g. "Hindi 5.1", "Telugu - Original")
+    titles = [str(track.title or "")] + [str(t) for t in (getattr(track, "other_title", None) or [])]
+    for t in titles:
+        for w in re.findall(r"[a-z]+", t.lower()):
+            if w in _TITLE_NAMES:
+                return _TITLE_NAMES[w]
+        found = [n for n in detect_langs(t) if n != "Dual Audio"]
+        if found:
+            return found[0]
     other = getattr(track, "other_language", None)
     if other and str(track.language or "und").lower() != "und":
         name = re.sub(r"[^A-Za-z]", "", str(other[0]))
@@ -135,6 +164,9 @@ def _read_langs(info):
                 langs.append(name)
         else:
             unresolved += 1
+            logger.info("Lens: audio track ki language nahi mili -> language=%r title=%r other_language=%r format=%r",
+                        getattr(t, "language", None), getattr(t, "title", None),
+                        getattr(t, "other_language", None), getattr(t, "format", None))
     return langs, unresolved, count
 
 
@@ -268,6 +300,8 @@ async def _process(client, message):
         for name in detect_in_text(text):
             if name not in langs:
                 langs.append(name)
+
+    logger.info("Lens: %s -> langs=%s (language-less tracks=%s, audio tracks=%s)", file_name, langs, unresolved, n_audio)
 
     fallback_text = ""
     if not langs:
