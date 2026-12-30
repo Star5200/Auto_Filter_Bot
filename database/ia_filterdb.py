@@ -173,7 +173,7 @@ async def save_file(media):
     bot_health.record_file_added()
     return True, 1
 
-async def get_search_results(chat_id, query, file_type=None, max_results=None, offset=0, filter=False):
+async def _search_results_raw(chat_id, query, file_type=None, max_results=None, offset=0, filter=False):
     if chat_id is not None and max_results is None:
         settings = await get_settings(int(chat_id))
         if "max_btn" not in settings:
@@ -247,6 +247,69 @@ async def get_search_results(chat_id, query, file_type=None, max_results=None, o
         if next_offset >= total_results:
             next_offset = ""
     return files, next_offset, total_results
+
+# --- Series ke episodes ko 1,2,3... ke sequence mein dikhana --------------------------------
+SERIES_SORT_LIMIT = 400  # itni files tak ek saath sort hoti hain (isse zyada hone par sabse nayi 400)
+_EP_SEASON = re.compile(r"(?<![A-Za-z])S(?:eason)?[\s._-]*0*(\d{1,2})(?!\d)", re.I)
+_EP_RANGE = re.compile(
+    r"(?<![A-Za-z])E(?:p(?:isode)?)?[\s._-]*0*(\d{1,3})\s*(?:to|-|\u2013)\s*(?:E(?:p(?:isode)?)?)?[\s._-]*0*(\d{1,3})(?!\d)", re.I)
+_EP_ONE = re.compile(r"(?<![A-Za-z])E(?:p(?:isode)?)?[\s._-]*0*(\d{1,3})(?!\d)", re.I)
+_EP_QUALITY = re.compile(r"(2160|1440|1080|720|576|480|360|240)p|(4k)", re.I)
+
+
+def _parse_episode(name):
+    """'Show S01E04 720p' -> (1, 4, 4) | 'Show S01 Combined E01-05' -> (1, 1, 5) | koi episode nahi -> None"""
+    name = str(name or "")
+    sm = _EP_SEASON.search(name)
+    season = int(sm.group(1)) if sm else 0
+    rm = _EP_RANGE.search(name)
+    if rm:
+        a, b = int(rm.group(1)), int(rm.group(2))
+        return season, min(a, b), max(a, b)
+    om = _EP_ONE.search(name)
+    if om:
+        a = int(om.group(1))
+        return season, a, a
+    return (season, 0, 0) if sm else None
+
+
+def _series_sort_key(f):
+    name = getattr(f, "file_name", "") or ""
+    p = _parse_episode(name)
+    if p is None:
+        return (1, 0, 0, 0, 0, 0, 0, name.lower())  # episode ka number nahi -> sabse neeche
+    season, a, b = p
+    qm = _EP_QUALITY.search(name)
+    quality = (int(qm.group(1)) if qm.group(1) else 2160) if qm else 0
+    return (0, season, a, 0 if a == b else 1, b, quality, getattr(f, "file_size", 0) or 0, name.lower())
+
+
+def _looks_like_series(files):
+    return sum(1 for f in files if (_parse_episode(getattr(f, "file_name", "")) or (0, 0, 0))[1] > 0) >= 2
+
+
+async def get_search_results(chat_id, query, file_type=None, max_results=None, offset=0, filter=False):
+    if chat_id is not None and max_results is None:
+        settings = await get_settings(int(chat_id))
+        if "max_btn" not in settings:
+            await save_group_settings(int(chat_id), "max_btn", True)
+            settings["max_btn"] = True
+        max_results = 10 if settings["max_btn"] else int(MAX_B_TN)
+    files, next_offset, total_results = await _search_results_raw(chat_id, query, file_type, max_results, offset, filter)
+    if not max_results:
+        return files, next_offset, total_results
+    try:
+        if offset > 0 or _looks_like_series(files):  # aage ke pages par bhi poori list se decide karo
+            full, _, _ = await _search_results_raw(None, query, file_type, SERIES_SORT_LIMIT, 0, filter)
+            if full and _looks_like_series(full):
+                full = sorted(full, key=_series_sort_key)
+                page = full[offset:offset + max_results]
+                nxt = offset + len(page)
+                return page, (nxt if nxt < len(full) else ""), len(full)
+    except Exception as e:
+        logger.warning("Series sort failed, normal order use ho raha hai: %s", e)
+    return files, next_offset, total_results
+
 
 async def get_bad_files(query, file_type=None):
     query = query.strip()
