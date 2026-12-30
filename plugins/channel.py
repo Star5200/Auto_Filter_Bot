@@ -92,6 +92,10 @@ RANGE_REGEX = re.compile(r'\bS(\d{1,2})[^\w\n\r]*E(?:p(?:isode)?)?0*(\d{1,3})\s*
 SINGLE_REGEX = re.compile(r'\bS(\d{1,2})[^\w\n\r]*E(?:p(?:isode)?)?0*(\d{1,3})', re.IGNORECASE)
 NAMED_REGEX = re.compile(r'Season\s*0*(\d{1,2})[\s\-,:]*Ep(?:isode)?\s*0*(\d{1,3})', re.IGNORECASE)
 EP_ONLY_RANGE = re.compile(r'\b(?:EP|Episode)0*(\d{1,3})\s*-\s*0*(\d{1,3})\b', re.IGNORECASE)
+# "S01 Combined E01-05" / "S01 Complete E06-10" jaise naam (season aur episode ke beech 1-2 shabd)
+LOOSE_RANGE = re.compile(r'\bS(\d{1,2})\b(?:[^\w\n\r]+[A-Za-z]{2,12}){0,2}[^\w\n\r]*E(?:p(?:isode)?)?0*(\d{1,3})\s*(?:to|-)\s*(?:E(?:p(?:isode)?)?)?0*(\d{1,3})', re.IGNORECASE)
+# sirf season likha ho (jaise "S01 Complete")
+SEASON_ONLY = re.compile(r'\bS(\d{1,2})\b', re.IGNORECASE)
 
 MEDIA_FILTER = filters.document | filters.video | filters.audio
 locks = defaultdict(asyncio.Lock)
@@ -120,7 +124,8 @@ def extract_ott_platform(text: str) -> str:
 
 def extract_season_episode(filename: str) -> Tuple[Optional[int], Optional[str]]:
     if m := EP_ONLY_RANGE.search(filename):
-        return 1, f"{int(m.group(1))}-{int(m.group(2))}"
+        sm = SEASON_ONLY.search(filename)  # "Dhindora S02 [Ep01-03]" -> season 2 (pehle hamesha 1 aata tha)
+        return (int(sm.group(1)) if sm else 1), f"{int(m.group(1))}-{int(m.group(2))}"
     for pattern in (RANGE_REGEX, SINGLE_REGEX, NAMED_REGEX):
         if m := pattern.search(filename):
             season = int(m.group(1))
@@ -129,6 +134,10 @@ def extract_season_episode(filename: str) -> Tuple[Optional[int], Optional[str]]
             else:
                 ep = m.group(2)
             return season, ep
+    if m := LOOSE_RANGE.search(filename):
+        return int(m.group(1)), f"{m.group(2)}-{m.group(3)}"
+    if m := SEASON_ONLY.search(filename):
+        return int(m.group(1)), None
     return None, None
 
 
@@ -217,6 +226,54 @@ async def _get_file_cover(bot, message=None, media=None) -> Optional[bytes]:
     return None
 
 
+def _file_data(filename, info, ts=None):
+    return {
+        "filename": filename,
+        "processed": info["processed"],
+        "quality": info["quality"],
+        "language": info["language"],
+        "ott_platform": info["ott_platform"],
+        "timestamp": ts or datetime.now(),
+        "tag": info["tag"],
+        "season": info["season"],
+        "episode": info["episode"],
+    }
+
+
+async def _announce_group(bot, base_name, entries):
+    """Ek movie/series ki saari files (entries = [(file_name, info, caption)]) ek hi post mein jodta hai."""
+    if not hasattr(db, "movie_updates"):
+        db.movie_updates = db.db.movie_updates
+    existing = await db.movie_updates.find_one({"_id": base_name})
+    if existing and existing.get("channel_id") != MOVIE_UPDATE_CHANNEL:
+        await db.movie_updates.delete_one({"_id": base_name})  # purane channel ka record
+        existing = None
+    if existing:
+        files = []
+        for old_file in existing.get("files", []):  # purani files naye format mein
+            fn = old_file.get("filename", "")
+            files.append(_file_data(fn, extract_media_info(fn, ""), old_file.get("timestamp")))
+        have = {f["filename"] for f in files}
+        for fn, info, _cap in entries:
+            if fn not in have:
+                files.append(_file_data(fn, info))
+                have.add(fn)
+        await db.movie_updates.update_one({"_id": base_name}, {"$set": {"files": files}})
+        await send_movie_update(bot, base_name)
+        return
+    await process_and_send_update(bot, entries[0][0], entries[0][2])  # doc + post banao (pehli file se)
+    doc = await db.movie_updates.find_one({"_id": base_name})
+    have = {f["filename"] for f in (doc or {}).get("files", [])}
+    extra = []
+    for fn, info, _cap in entries:
+        if fn not in have:
+            extra.append(_file_data(fn, info))
+            have.add(fn)
+    if extra and doc:
+        await db.movie_updates.update_one({"_id": base_name}, {"$push": {"files": {"$each": extra}}})
+        await update_movie_message(bot, base_name)
+
+
 @Client.on_message(filters.command("announce") & filters.user(ADMINS))
 async def announce_movie_update(bot, message):
     try:
@@ -234,44 +291,21 @@ async def announce_movie_update(bot, message):
     sts = await message.reply_text(f"<b>🔎 {len(queries)} movie(s) process ho rahi hain...</b>")
     posted, not_found, failed = [], [], []
     for query in queries:
-        files, total = await get_bad_files(query)
+        search_q = re.sub(r"\s+", " ", re.sub(r"[._\-+]+", " ", query)).strip()  # 'Ishk.Dum.S01' -> 'Ishk Dum S01'
+        files, total = await get_bad_files(search_q)
         if not files:
             not_found.append(query)
             continue
-        f = files[0]
-        file_name = getattr(f, "file_name", "")
-        caption = getattr(f, "caption", None) or ""
         try:
-            media_info = extract_media_info(file_name, caption)
-            base_name = media_info["base_name"]
-            existing = await db.movie_updates.find_one({"_id": base_name})
-            if existing and existing.get("channel_id") != MOVIE_UPDATE_CHANNEL:
-                await db.movie_updates.delete_one({"_id": base_name})  # purane channel ka record
-                existing = None
-            if existing:
-                refreshed_files = []
-                for old_file in existing.get("files", []):
-                    fn = old_file.get("filename", "")
-                    info = extract_media_info(fn, "")
-                    refreshed_files.append({
-                        "filename": fn,
-                        "processed": info["processed"],
-                        "quality": info["quality"],
-                        "language": info["language"],
-                        "ott_platform": info["ott_platform"],
-                        "timestamp": old_file.get("timestamp", datetime.now()),
-                        "tag": info["tag"],
-                        "season": info["season"],
-                        "episode": info["episode"],
-                    })
-                await db.movie_updates.update_one(
-                    {"_id": base_name},
-                    {"$set": {"files": refreshed_files}}
-                )
-                await send_movie_update(bot, base_name)
-            else:
-                await process_and_send_update(bot, file_name, caption)
-            posted.append(query)
+            groups = {}
+            for f in files[:200]:
+                fn = getattr(f, "file_name", "") or ""
+                cap = getattr(f, "caption", None) or ""
+                info = extract_media_info(fn, cap)
+                groups.setdefault(info["base_name"], []).append((fn, info, cap))
+            for base_name, entries in groups.items():
+                await _announce_group(bot, base_name, entries)
+            posted.append(f"{query} ({sum(len(v) for v in groups.values())} files)")
         except Exception as e:
             logger.exception("Error in /announce for %s", query)
             failed.append(query)
@@ -491,7 +525,7 @@ def extract_media_info(filename: str, caption: str):
     season, episode = extract_season_episode(filename)
     if season is not None:
         tag = "#SERIES"
-        if m := (RANGE_REGEX.search(filename) or SINGLE_REGEX.search(filename) or NAMED_REGEX.search(filename) or EP_ONLY_RANGE.search(filename)):
+        if m := (RANGE_REGEX.search(filename) or SINGLE_REGEX.search(filename) or NAMED_REGEX.search(filename) or EP_ONLY_RANGE.search(filename) or LOOSE_RANGE.search(filename) or SEASON_ONLY.search(filename)):
             match_str = m.group(0)
             start_idx = filename.lower().find(match_str.lower())
             end_idx = start_idx + len(match_str)
