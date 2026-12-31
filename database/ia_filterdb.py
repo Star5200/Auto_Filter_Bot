@@ -274,14 +274,19 @@ def _parse_episode(name):
 
 
 def _series_sort_key(f):
+    """Order: 1) Combined packs (E01-05) / poora season pack  2) 480p ke episodes  3) 720p ke  4) 1080p ke
+    Har group ke andar season -> episode number ke sequence mein."""
     name = getattr(f, "file_name", "") or ""
     p = _parse_episode(name)
     if p is None:
-        return (1, 0, 0, 0, 0, 0, 0, name.lower())  # episode ka number nahi -> sabse neeche
+        return (2, 0, 0, 0, 0, 0, name.lower())  # episode ka number nahi -> sabse neeche
     season, a, b = p
     qm = _EP_QUALITY.search(name)
-    quality = (int(qm.group(1)) if qm.group(1) else 2160) if qm else 0
-    return (0, season, a, 0 if a == b else 1, b, quality, getattr(f, "file_size", 0) or 0, name.lower())
+    quality = (int(qm.group(1)) if qm.group(1) else 2160) if qm else 9999  # quality na likhi ho toh us season ke end mein
+    size = getattr(f, "file_size", 0) or 0
+    if a != b or a == 0:  # combined pack (E01-05) ya Complete season
+        return (0, season, quality, a, b, size, name.lower())
+    return (1, season, quality, a, b, size, name.lower())
 
 
 def _looks_like_series(files):
