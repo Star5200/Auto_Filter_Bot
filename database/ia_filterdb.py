@@ -250,10 +250,10 @@ async def _search_results_raw(chat_id, query, file_type=None, max_results=None, 
 
 # --- Series ke episodes ko 1,2,3... ke sequence mein dikhana --------------------------------
 SERIES_SORT_LIMIT = 400  # itni files tak ek saath sort hoti hain (isse zyada hone par sabse nayi 400)
-logger.info("ia_filterdb: series sorting v2 active (combined pehle, phir 480p/720p/1080p episodes)")
 _EP_SEASON = re.compile(r"(?<![A-Za-z])S(?:eason)?[\s._-]*0*(\d{1,2})(?!\d)", re.I)
 _EP_RANGE = re.compile(
-    r"(?<![A-Za-z])E(?:p(?:isode)?)?[\s._-]*0*(\d{1,3})\s*(?:to|-|\u2013)\s*(?:E(?:p(?:isode)?)?)?[\s._-]*0*(\d{1,3})(?!\d)", re.I)
+    # 'E01-05' / 'E01 to E05' / 'E01 05' / 'E01 E05'  (DB mein naam aksar 'E01 05' ki tarah space se stored hota hai)
+    r"(?<![A-Za-z])E(?:p(?:isode)?)?[\s._-]*0*(\d{1,3})(?:\s*(?:to|-|\u2013)\s*|\s+)(?:E(?:p(?:isode)?)?)?[\s._-]*0*(\d{1,3})(?![A-Za-z\d])", re.I)
 _EP_ONE = re.compile(r"(?<![A-Za-z])E(?:p(?:isode)?)?[\s._-]*0*(\d{1,3})(?!\d)", re.I)
 _EP_QUALITY = re.compile(r"(2160|1440|1080|720|576|480|360|240)p|(4k)", re.I)
 
@@ -264,9 +264,8 @@ def _parse_episode(name):
     sm = _EP_SEASON.search(name)
     season = int(sm.group(1)) if sm else 0
     rm = _EP_RANGE.search(name)
-    if rm:
-        a, b = int(rm.group(1)), int(rm.group(2))
-        return season, min(a, b), max(a, b)
+    if rm and int(rm.group(2)) > int(rm.group(1)):
+        return season, int(rm.group(1)), int(rm.group(2))
     om = _EP_ONE.search(name)
     if om:
         a = int(om.group(1))
