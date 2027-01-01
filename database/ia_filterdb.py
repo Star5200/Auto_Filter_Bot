@@ -250,6 +250,7 @@ async def _search_results_raw(chat_id, query, file_type=None, max_results=None, 
 
 # --- Series ke episodes ko 1,2,3... ke sequence mein dikhana --------------------------------
 SERIES_SORT_LIMIT = 400  # itni files tak ek saath sort hoti hain (isse zyada hone par sabse nayi 400)
+logger.info("ia_filterdb: series sorting v2 active (combined pehle, phir 480p/720p/1080p episodes)")
 _EP_SEASON = re.compile(r"(?<![A-Za-z])S(?:eason)?[\s._-]*0*(\d{1,2})(?!\d)", re.I)
 _EP_RANGE = re.compile(
     r"(?<![A-Za-z])E(?:p(?:isode)?)?[\s._-]*0*(\d{1,3})\s*(?:to|-|\u2013)\s*(?:E(?:p(?:isode)?)?)?[\s._-]*0*(\d{1,3})(?!\d)", re.I)
